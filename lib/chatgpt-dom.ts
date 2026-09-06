@@ -6,6 +6,7 @@
 const SELECTORS = {
   composer: '#prompt-textarea, [data-testid="prompt-textarea"]',
   sendButton: '[data-testid="send-button"], button[aria-label="Send prompt"], button[aria-label="Send message"]',
+  stopButton: '[data-testid="stop-button"], button[aria-label="Stop generating"], button[aria-label="Stop generating response"]',
   assistantMessage: '[data-message-author-role="assistant"]',
 };
 
@@ -147,10 +148,55 @@ export async function waitAndClickSend(timeoutMs = 8000): Promise<boolean> {
 // glitching, so this stays a plain reload. The compact-and-continue flow
 // hands off the pending seed through sessionStorage rather than trying to
 // keep running past this call.
-export function navigateToNewChat(): void {
+//
+// `suffix` must be a query string (e.g. "?x=1"), never a hash fragment -
+// changing only the hash is always a same-document navigation in every
+// browser, even when the hash value itself changes, so it would never
+// actually reload the page or re-run this content script.
+export function navigateToNewChat(suffix = ''): void {
   const match = window.location.pathname.match(PROJECT_PATH_PATTERN);
   const path = match ? `/g/${match[1]}` : '/';
-  window.location.assign(`https://chatgpt.com${path}`);
+  window.location.assign(`https://chatgpt.com${path}${suffix}`);
+}
+
+// Confirms generation actually began before anything starts measuring
+// "quiet" - without this gate, a brief pre-stream network gap looks
+// identical to "already done".
+export async function waitForResponseStart(timeoutMs = 15_000): Promise<boolean> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (document.querySelector(SELECTORS.stopButton)) return true;
+    await sleep(150);
+  }
+  return false;
+}
+
+// Only trusting the stop button flipping back to a send button is too
+// fragile on its own - it and the DOM writes it gates aren't perfectly in
+// phase. Requiring both the button reverting AND the message DOM going quiet
+// for a debounce window before extracting text avoids both a false-early
+// read mid-stream and a false-complete read from a momentary button flicker.
+export async function waitForResponseComplete(timeoutMs = 120_000): Promise<boolean> {
+  const start = Date.now();
+  const quietMs = 700;
+  let lastMutation = Date.now();
+
+  const observer = new MutationObserver(() => {
+    lastMutation = Date.now();
+  });
+  observer.observe(document.body, { subtree: true, childList: true, characterData: true });
+
+  try {
+    while (Date.now() - start < timeoutMs) {
+      const isQuiet = Date.now() - lastMutation >= quietMs;
+      const stillGenerating = document.querySelector(SELECTORS.stopButton) !== null;
+      if (isQuiet && !stillGenerating) return true;
+      await sleep(150);
+    }
+    return false;
+  } finally {
+    observer.disconnect();
+  }
 }
 
 export async function waitForComposer(timeoutMs = 15_000): Promise<HTMLElement> {
